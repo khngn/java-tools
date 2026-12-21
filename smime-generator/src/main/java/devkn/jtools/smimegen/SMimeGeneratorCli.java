@@ -22,6 +22,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Properties;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -33,7 +35,9 @@ public class SMimeGeneratorCli {
     //private static final PrettyLogger logger = PrettyLoggerFactory.getLogger(SMimeGeneratorCli.class);
     private static final Logger LOGGER = LoggerFactory.getLogger(SMimeGeneratorCli.class);
     private static final ObjectMapper objectMapper = new ObjectMapper()
-            .setDefaultPropertyInclusion(JsonInclude.Include.NON_NULL);
+        .setDefaultPropertyInclusion(JsonInclude.Include.NON_NULL);
+
+    private static final int MAX_THREADS = 4;
 
     public static void main(String[] args) {
         LOGGER.info("Starting {}", SMimeGeneratorCli.class.getSimpleName(), kv("args", args));
@@ -42,14 +46,8 @@ public class SMimeGeneratorCli {
         //logger.time("main");
         SMimeGenerationRequest request = SMimeGenerationRequest.fromJsonString(args[0]);
 
-        SMimeGenerator sMimeGenerator = new SMimeGenerator(
-                Paths.get(URI.create(request.signingX509Uri())),
-                Paths.get(URI.create(request.signingPkcs8Uri())),
-                request.signingPkcs8Password().toCharArray(),
-                Paths.get(URI.create((request.encryptX509Uri())))
-        );
-        Session session = Session.getDefaultInstance(new Properties());
-        Processor processor = new Processor(sMimeGenerator, session);
+        // Create a ThreadLocal Processor for each thread to avoid re-initializing the SMimeGenerator and Session
+        ThreadLocal<Processor> processors = ThreadLocal.withInitial(() -> createSmimeProcessor(request));
 
         // There are two modes of operation:
         // 1. If both mimeMessagesDirUri and outputDirUri are provided, process all JSON files in the input directory
@@ -64,12 +62,17 @@ public class SMimeGeneratorCli {
             ensureWritableDirectory(outputDir);
 
             // Read json files in inputDir
-            try (Stream<Path> paths = Files.list(inputDir)) {
+            try (Stream<Path> paths = Files.list(inputDir);
+                 ExecutorService executor = Executors.newFixedThreadPool(MAX_THREADS)) {
+
                 paths.filter(Files::isRegularFile).filter(path -> path.toString().endsWith(".json")).forEach(inputJson -> {
                     // Use inputUri file name sans extension
                     String outName = JPaths.fileNameWithoutExtension(inputJson);
                     Path outputFilePath = outputDir.resolve(outName);
-                    processor.process(inputJson, outputFilePath);
+                    executor.submit(() -> {
+                        Processor processor = processors.get();
+                        processor.process(inputJson, outputFilePath);
+                    });
                 });
             } catch (IOException e) {
                 throw new RuntimeException("Failed to list inputUri directory: " + inputDir, e);
@@ -78,7 +81,9 @@ public class SMimeGeneratorCli {
             }
         } else {
             // Wrap "System.in" in a BufferedReader to read line-by-line efficiently
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in))) {
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
+                 ExecutorService executor = Executors.newFixedThreadPool(MAX_THREADS)) {
+
                 String line;
                 // This loop blocks and waits until a new line arrives from caller
                 while ((line = reader.readLine()) != null) {
@@ -87,7 +92,10 @@ public class SMimeGeneratorCli {
 
                     // Parse the incoming JSON line from caller
                     SMimeGenerationEventIn inEvent = SMimeGenerationEventIn.of(line);
-                    processor.process(Paths.get(inEvent.input()), Paths.get(inEvent.output()));
+                    executor.submit(() -> {
+                        Processor processor = processors.get();
+                        processor.process(Paths.get(inEvent.input()), Paths.get(inEvent.output()));
+                    });
                 }
             } catch (IOException e) {
                 throw new RuntimeException(e);
@@ -125,5 +133,16 @@ public class SMimeGeneratorCli {
             }
         }
 
+    }
+
+    private static Processor createSmimeProcessor(SMimeGenerationRequest request) {
+        SMimeGenerator sMimeGenerator = new SMimeGenerator(
+            Paths.get(URI.create(request.signingX509Uri())),
+            Paths.get(URI.create(request.signingPkcs8Uri())),
+            request.signingPkcs8Password().toCharArray(),
+            Paths.get(URI.create((request.encryptX509Uri())))
+        );
+        Session session = Session.getDefaultInstance(new Properties());
+        return new Processor(sMimeGenerator, session);
     }
 }
